@@ -9,3 +9,5 @@ transform = transforms.Compose([
     transforms.Normalize((0.1307,), (0.3081,)),
     transforms.ToTensor()
 ])
+
+train_dataset = MNIST("./data", True, transform, download=True)
