@@ -7,8 +7,8 @@ import torchvision.transforms as transforms
 
 transform = transforms.Compose([
     transforms.Resize((28, 28)),
-    transforms.Normalize((0.1307,), (0.3081,)),
-    transforms.ToTensor()
+    transforms.ToTensor(),
+    transforms.Normalize((0.1307,), (0.3081,))
 ])
 
 train_dataset = MNIST("./data", True, transform, download=True)
