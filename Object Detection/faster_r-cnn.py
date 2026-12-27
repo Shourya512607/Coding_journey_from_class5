@@ -3,7 +3,9 @@ import torch.nn as nn
 from torchvision.models.detection.anchor_utils import AnchorGenerator
 from torchvision.models.detection.image_list import ImageList
 from torchvision.models.detection._utils import BoxCoder
+from torchvision.ops import nms, clip_boxes_to_image
 
+# This is the function that converts Anchor_Box to Proposal_Box inside RPN and converts Proposal_Box into Detection_bbox inside RoI head.
 def apply_regression_pred_to_anchors_or_proposals(box_coder, bbox_transform_pred, anchors_or_proposals):
     pred_boxes = box_coder.decode(
         bbox_transform_pred,
@@ -19,6 +21,9 @@ class RPN(nn.Module):
         self.scales = [128, 256, 512]
         self.aspect_ratios = [0.5, 1, 2]
         self.num_anchors = len(self.scales) * len(self.aspect_ratios)
+        self.pre_nms_top_n = 2000
+        self.post_nms_top_n = 1000
+        self.nms_thresh = 0.7
 
         self.anchor_generator = AnchorGenerator(
             sizes = (self.scales,),
@@ -55,8 +60,25 @@ class RPN(nn.Module):
         bbox_offset_preds = bbox_offset_preds.unflatten(-1, (self.num_anchors, 4))
         bbox_offset_preds = torch.flatten(bbox_offset_preds, 0, 3)
 
+        # Converts Anchor boxes into proposals for the RoI.
         proposals = apply_regression_pred_to_anchors_or_proposals(
             self.box_coder,
             bbox_offset_preds.detach(),
             anchors
         ).squeeze(1)
+
+        scores = cls_logits.sigmoid().flatten() # objectness
+
+        # Pre-NMS selection for the best 2000 proposals to be used for detection
+        num_top = min(self.pre_nms_top_n, scores.numel())
+        scores, top_indices = scores.topk(num_top) # Format : index: 0 and scores: 0.9
+        proposals = proposals[top_indices] 
+
+        # Post NMS processsing step selecting only 1000 best proposals. Includes during-NMS processing as well.
+        keep = nms(proposals, scores, self.nms_thresh)    
+        keep = keep[:self.post_nms_top_n]
+        proposals = proposals[keep]
+        scores = scores[keep]
+
+        # Clipping boxes so that they can fit inside the image an average of 500x375 according to the VOC 2007 dataset.
+        proposals = clip_boxes_to_image(proposals, image.shape[-2:])
