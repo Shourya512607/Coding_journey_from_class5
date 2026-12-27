@@ -1,9 +1,10 @@
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 from torchvision.models.detection.anchor_utils import AnchorGenerator
 from torchvision.models.detection.image_list import ImageList
-from torchvision.models.detection._utils import BoxCoder
-from torchvision.ops import nms, clip_boxes_to_image
+from torchvision.models.detection._utils import BoxCoder, BalancedPositiveNegativeSampler
+from torchvision.ops import nms, clip_boxes_to_image, box_iou
 
 # This is the function that converts Anchor_Box to Proposal_Box inside RPN and converts Proposal_Box into Detection_bbox inside RoI head.
 def apply_regression_pred_to_anchors_or_proposals(box_coder, bbox_transform_pred, anchors_or_proposals):
@@ -12,6 +13,13 @@ def apply_regression_pred_to_anchors_or_proposals(box_coder, bbox_transform_pred
         [anchors_or_proposals]
     )
     return pred_boxes
+
+def boxes_to_transformation_targets(box_coder, anchors_or_proposals, gt_boxes):
+    targets = box_coder.decode(
+        [gt_boxes],
+        [anchors_or_proposals]
+    )
+    return targets[0]
 
 
 class RPN(nn.Module):
@@ -30,6 +38,11 @@ class RPN(nn.Module):
             aspect_ratios = (self.aspect_ratios,)
         )
 
+        self.sampler = BalancedPositiveNegativeSampler(
+            batch_size_per_image=256,
+            positive_fraction=0.5
+        )
+
         self.box_coder = BoxCoder(weights=(1.0, 1.0, 1.0, 1.0))
         
         # in_channels in the out_channels field and a weird 3x3 conv is there to refine the features for the 1x1 convs and to give neighbouring relations to 1x1 conv for them to predict easily.
@@ -44,7 +57,27 @@ class RPN(nn.Module):
         image_list = ImageList(image, image_sizes)
         anchors = self.anchor_generator(image_list, [feat])[0]
         return anchors
-        
+
+    def assign_targets_to_anchors(anchors, gt_boxes):
+        iou = box_iou(anchors, gt_boxes)
+        matched_iou, matched_idxs = iou.max(dim=1)
+        labels = torch.where(matched_iou>=0.7, 1, torch.where(matched_iou < 0.3, 0, -1))
+        labels[iou.argmax(dim=0)] = 1
+        matched_gt_boxes = gt_boxes[matched_idxs]
+        return labels, matched_gt_boxes
+
+    def rpn_loss(cls_scores, bbox_offset_preds, labels, regression_targets, positive_masks, negative_masks):
+        sampled_mask = positive_masks | negative_masks
+
+        objectness_loss = F.binary_cross_entropy_with_logits(cls_scores[sampled_mask], labels[sampled_mask].float())
+        box_loss = F.smooth_l1_loss(
+            bbox_offset_preds[sampled_mask]
+            regression_targets[positive_masks]
+            beta = 1/9,
+            reduction="sum"
+        )
+        box_loss = box_loss/sampled_mask.sum()
+        return objectness_loss + box_loss
 
     def forward(self, image, feat, target):
         rpn_feat = nn.ReLU()(self.rpn_conv(feat))
@@ -61,12 +94,17 @@ class RPN(nn.Module):
         bbox_offset_preds = bbox_offset_preds.unflatten(-1, (self.num_anchors, 4))
         bbox_offset_preds = torch.flatten(bbox_offset_preds, 0, 3)
 
+        labels, matched_gt_boxes = self.assign_targets_to_anchors(anchors, target["bboxes"][0])
+        positive_masks, negative_masks = self.sampler([labels])
+
         # Converts Anchor boxes into proposals for the RoI.
         proposals = apply_regression_pred_to_anchors_or_proposals(
             self.box_coder,
             bbox_offset_preds.detach(),
             anchors
         ).squeeze(1)
+
+        regression_targets = boxes_to_transformation_targets(self.box_coder, anchors, matched_gt_boxes)
 
         scores = cls_logits.sigmoid().flatten() # objectness
 
@@ -84,4 +122,7 @@ class RPN(nn.Module):
         proposals = proposals[keep]
         scores = scores[keep]
 
-        return proposals
+        # Calculation of loss for the RPN.
+        losses = self.rpn_loss(cls_logits, bbox_offset_preds, labels, regression_targets, positive_masks, negative_masks)
+
+        return proposals, losses
