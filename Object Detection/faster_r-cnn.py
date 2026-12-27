@@ -43,7 +43,7 @@ class RPN(nn.Module):
         image_sizes = [(image.shape[-2], image.shape[-1])]
         image_list = ImageList(image, image_sizes)
         anchors = self.anchor_generator(image_list, [feat])[0]
-        return self.num_anchors
+        return anchors
         
 
     def forward(self, image, feat, target):
