@@ -82,3 +82,4 @@ class RPN(nn.Module):
 
         # Clipping boxes so that they can fit inside the image an average of 500x375 according to the VOC 2007 dataset.
         proposals = clip_boxes_to_image(proposals, image.shape[-2:])
+        return proposals
