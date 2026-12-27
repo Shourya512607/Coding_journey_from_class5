@@ -43,6 +43,7 @@ class RPN(nn.Module):
         image_sizes = [(image.shape[-2], image.shape[-1])]
         image_list = ImageList(image, image_sizes)
         anchors = self.anchor_generator(image_list, [feat])[0]
+        return self.num_anchors
         
 
     def forward(self, image, feat, target):
@@ -69,6 +70,9 @@ class RPN(nn.Module):
 
         scores = cls_logits.sigmoid().flatten() # objectness
 
+        # Clipping boxes so that they can fit inside the image an average of 500x375 according to the VOC 2007 dataset.
+        proposals = clip_boxes_to_image(proposals, image.shape[-2:])
+
         # Pre-NMS selection for the best 2000 proposals to be used for detection
         num_top = min(self.pre_nms_top_n, scores.numel())
         scores, top_indices = scores.topk(num_top) # Format : index: 0 and scores: 0.9
@@ -80,6 +84,4 @@ class RPN(nn.Module):
         proposals = proposals[keep]
         scores = scores[keep]
 
-        # Clipping boxes so that they can fit inside the image an average of 500x375 according to the VOC 2007 dataset.
-        proposals = clip_boxes_to_image(proposals, image.shape[-2:])
         return proposals
