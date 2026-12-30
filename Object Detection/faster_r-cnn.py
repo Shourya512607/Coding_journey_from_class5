@@ -15,7 +15,7 @@ def apply_regression_pred_to_anchors_or_proposals(box_coder, bbox_transform_pred
     return pred_boxes
 
 def boxes_to_transformation_targets(box_coder, anchors_or_proposals, gt_boxes):
-    targets = box_coder.decode(
+    targets = box_coder.encode(
         [gt_boxes],
         [anchors_or_proposals]
     )
@@ -58,7 +58,7 @@ class RPN(nn.Module):
         anchors = self.anchor_generator(image_list, [feat])[0]
         return anchors
 
-    def assign_targets_to_anchors(anchors, gt_boxes):
+    def assign_targets_to_anchors(self, anchors, gt_boxes):
         iou = box_iou(anchors, gt_boxes)
         matched_iou, matched_idxs = iou.max(dim=1)
         labels = torch.where(matched_iou>=0.7, 1, torch.where(matched_iou < 0.3, 0, -1))
@@ -66,13 +66,13 @@ class RPN(nn.Module):
         matched_gt_boxes = gt_boxes[matched_idxs]
         return labels, matched_gt_boxes
 
-    def rpn_loss(cls_scores, bbox_offset_preds, labels, regression_targets, positive_masks, negative_masks):
+    def rpn_loss(self, cls_scores, bbox_offset_preds, labels, regression_targets, positive_masks, negative_masks):
         sampled_mask = positive_masks | negative_masks
 
         objectness_loss = F.binary_cross_entropy_with_logits(cls_scores[sampled_mask], labels[sampled_mask].float())
         box_loss = F.smooth_l1_loss(
-            bbox_offset_preds[sampled_mask]
-            regression_targets[positive_masks]
+            bbox_offset_preds[sampled_mask],
+            regression_targets[positive_masks],
             beta = 1/9,
             reduction="sum"
         )
@@ -87,7 +87,7 @@ class RPN(nn.Module):
 
         # cls_logits -> B, Anchors, H, W ... H and W = height and width of the feature map
         cls_logits = cls_logits.permute(0, 2, 3, 1)
-        cls_logits = torch.flatten(cls_logits, 0, 3).unsqueeze(1)
+        cls_logits = torch.flatten(cls_logits, 0, 3)
 
         # bbox_offset_preds -> B, Anchors, H, W, 4
         bbox_offset_preds = bbox_offset_preds.permute(0, 2, 3, 1)
@@ -96,6 +96,8 @@ class RPN(nn.Module):
 
         labels, matched_gt_boxes = self.assign_targets_to_anchors(anchors, target["bboxes"][0])
         positive_masks, negative_masks = self.sampler([labels])
+        positive_masks = positive_masks[0].bool()
+        negative_masks = negative_masks[0].bool()
 
         # Converts Anchor boxes into proposals for the RoI.
         proposals = apply_regression_pred_to_anchors_or_proposals(
