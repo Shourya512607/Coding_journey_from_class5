@@ -36,7 +36,7 @@ The training pipeline uses:
 
 Training data is loaded with a batch size of 32 and shuffling enabled.
 
-![MNIST Classifier Architecture](.github/images/image.png)
+![MNIST Classifier Architecture](.github/images/designer.png)
 
 ### CNN architecture
 
