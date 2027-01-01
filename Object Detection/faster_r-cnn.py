@@ -4,15 +4,16 @@ import torch.nn.functional as F
 from torchvision.models.detection.anchor_utils import AnchorGenerator
 from torchvision.models.detection.image_list import ImageList
 from torchvision.models.detection._utils import BoxCoder, BalancedPositiveNegativeSampler
-from torchvision.ops import nms, clip_boxes_to_image, box_iou
+from torchvision.ops import nms, clip_boxes_to_image, box_iou, roi_align
 
 # This is the function that converts Anchor_Box to Proposal_Box inside RPN and converts Proposal_Box into Detection_bbox inside RoI head.
 def apply_regression_pred_to_anchors_or_proposals(box_coder, bbox_transform_pred, anchors_or_proposals):
+    shape = bbox_transform_pred.shape
     pred_boxes = box_coder.decode(
-        bbox_transform_pred,
-        [anchors_or_proposals]
+        bbox_transform_pred.reshape(-1, shape[-1]),
+        [anchors_or_proposals.reshape(-1, 4)]
     )
-    return pred_boxes
+    return pred_boxes.reshape(shape)
 
 def boxes_to_transformation_targets(box_coder, anchors_or_proposals, gt_boxes):
     targets = box_coder.encode(
@@ -132,12 +133,14 @@ class RPN(nn.Module):
 class ROIHead(nn.Module):
     def __init__(self, num_classes=21, in_channels=512):
         super(ROIHead, self).__init__()
+        self.num_classes = num_classes
         self.pool_size = 7
         self.fc_inner_dim = 1024
         self.fc6 = nn.Linear(in_channels * self.pool_size * self.pool_size, self.fc_inner_dim)
         self.fc7 = nn.Linear(self.fc_inner_dim, self.fc_inner_dim)
         self.fc_cls = nn.Linear(self.fc_inner_dim, num_classes)
         self.fc_bbox = nn.Linear(self.fc_inner_dim, num_classes*4)
+        self.box_coder = BoxCoder(weights=(10., 10., 5., 5.))
         self.roi_sampler = BalancedPositiveNegativeSampler(128, 0.25)
 
     def assign_targets_to_proposals(self, proposals, gt_boxes, gt_labels):
@@ -154,20 +157,38 @@ class ROIHead(nn.Module):
         neg_idx = torch.where(negative[0])[0]
         return torch.cat([pos_idx, neg_idx])
 
-    def encode_boxes(self, proposals, gt_boxes):
-        px = (proposals[:, 0] + proposals[:, 2]) / 2
-        py = (proposals[:, 1] + proposals[:, 3]) / 2
-        pw = proposals[:, 2] - proposals[:, 0]
-        ph = proposals[:, 3] - proposals[:, 1]
+    def roi_loss(self, cls_logits, bbox_preds, labels, bbox_targets):
+        cls_loss = F.cross_entropy(cls_logits, labels)
+        bbox_preds = bbox_preds.reshape(-1, self.num_classes, 4)
+        positive = labels > 0
 
-        gx = (gt_boxes[:, 0] + gt_boxes[:, 2]) / 2
-        gy = (gt_boxes[:, 1] + gt_boxes[:, 3]) / 2
-        gw = gt_boxes[:, 2] - gt_boxes[:, 0]
-        gh = gt_boxes[:, 3] - gt_boxes[:, 1]
+        if positive.any():
+            reg_loss = F.smooth_l1_loss(bbox_preds[positive, labels[positive]], bbox_targets[positive])
+        else:
+            reg_loss = bbox_preds.sum() * 0 
+        return cls_loss + reg_loss
+    
+    def forward(self, feat, proposals, gt_boxes=None, gt_labels=None):
+        if self.training:
+            proposals = torch.cat([proposals, gt_boxes], dim=0)
+            labels, matched_boxes = self.assign_targets_to_proposals(proposals, gt_boxes, gt_labels)
+            sampled_idx = self.sample_rois(labels)
+            proposals = proposals[sampled_idx]
+            labels = labels[sampled_idx]
+            matched_boxes = matched_boxes[sampled_idx]
+            bbox_targets = boxes_to_transformation_targets(self.box_coder, proposals, matched_boxes)
 
-        dx = (gx - px) / pw
-        dy = (gy - py) / ph
-        dw = torch.log(gw / pw)
-        dh = torch.log(gh / ph)
+        roi_feats = roi_align(feat, [proposals], output_size=(7, 7), spatial_scale=1/16, sampling_ratio=2, aligned=True)
+        x = roi_feats.flatten(start_dim=1)
+        x = torch.relu(self.fc1(x))
+        x = torch.relu(self.fc2(x))
+        cls_logits = self.fc_cls(x)
+        bbox_preds = self.fc_bbox(x)
 
-        return torch.stack([dx, dy, dw, dh], dim=1)
+        if self.training:
+            loss = self.roi_loss(cls_logits, bbox_preds, labels, bbox_targets)
+            return cls_logits, bbox_preds, loss
+
+        bbox_preds = bbox_preds.reshape(-1, self.num_classes, 4)
+        boxes = apply_regression_pred_to_anchors_or_proposals(self.box_coder, bbox_preds, proposals[:, None, :])
+        return cls_logits, boxes
