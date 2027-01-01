@@ -128,3 +128,46 @@ class RPN(nn.Module):
         losses = self.rpn_loss(cls_logits, bbox_offset_preds, labels, regression_targets, positive_masks, negative_masks)
 
         return proposals, losses
+
+class ROIHead(nn.Module):
+    def __init__(self, num_classes=21, in_channels=512):
+        super(ROIHead, self).__init__()
+        self.pool_size = 7
+        self.fc_inner_dim = 1024
+        self.fc6 = nn.Linear(in_channels * self.pool_size * self.pool_size, self.fc_inner_dim)
+        self.fc7 = nn.Linear(self.fc_inner_dim, self.fc_inner_dim)
+        self.fc_cls = nn.Linear(self.fc_inner_dim, num_classes)
+        self.fc_bbox = nn.Linear(self.fc_inner_dim, num_classes*4)
+        self.roi_sampler = BalancedPositiveNegativeSampler(128, 0.25)
+
+    def assign_targets_to_proposals(self, proposals, gt_boxes, gt_labels):
+        iou = box_iou(proposals, gt_boxes)
+        max_iou, matched_idx = iou.max(dim=1)
+        labels = gt_labels[matched_idx].clone()
+        labels[max_iou < 0.5] = 0
+        matched_boxes = gt_boxes[matched_idx]
+        return labels, matched_boxes
+
+    def sample_rois(self, labels):
+        positive, negative = self.roi_sampler([labels])
+        pos_idx = torch.where(negative[0])[0]
+        neg_idx = torch.where(negative[0])[0]
+        return torch.cat([pos_idx, neg_idx])
+
+    def encode_boxes(self, proposals, gt_boxes):
+        px = (proposals[:, 0] + proposals[:, 2]) / 2
+        py = (proposals[:, 1] + proposals[:, 3]) / 2
+        pw = proposals[:, 2] - proposals[:, 0]
+        ph = proposals[:, 3] - proposals[:, 1]
+
+        gx = (gt_boxes[:, 0] + gt_boxes[:, 2]) / 2
+        gy = (gt_boxes[:, 1] + gt_boxes[:, 3]) / 2
+        gw = gt_boxes[:, 2] - gt_boxes[:, 0]
+        gh = gt_boxes[:, 3] - gt_boxes[:, 1]
+
+        dx = (gx - px) / pw
+        dy = (gy - py) / ph
+        dw = torch.log(gw / pw)
+        dh = torch.log(gh / ph)
+
+        return torch.stack([dx, dy, dw, dh], dim=1)
